@@ -1,0 +1,349 @@
+"use strict";
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let lastIssued = null; // { text, filename }
+
+  // ------------------------------------------------------------ helpers
+  function el(tag, props = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (k === "class") node.className = v;
+      else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+      else node.setAttribute(k, v);
+    }
+    for (const c of children) if (c !== null && c !== undefined) node.append(c);
+    return node;
+  }
+  function say(id, ok, text) {
+    const m = $(id);
+    m.className = "msg " + (ok ? "ok" : "bad");
+    m.textContent = text || "";
+  }
+  async function api(path, opts = {}) {
+    const init = { credentials: "same-origin", ...opts };
+    if (opts.body !== undefined) {
+      init.method = opts.method || "POST";
+      init.headers = { "Content-Type": "application/json" };
+      init.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(path, init);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `The server answered ${res.status}. Reload the page and try again.`);
+    return data;
+  }
+  function download(text, filename) {
+    const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    const a = el("a", { href: url, download: filename });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  function day(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    return isNaN(d) ? String(iso) : d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+  }
+  function facts(dl, rows) {
+    dl.replaceChildren();
+    for (const [k, v, cls] of rows) {
+      if (v === null || v === undefined || v === "") continue;
+      dl.append(el("dt", {}, k), el("dd", cls ? { class: cls } : {}, v));
+    }
+  }
+
+  // ------------------------------------------------------------ tabs
+  const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+  function select(tab) {
+    for (const t of tabs) {
+      const on = t === tab;
+      t.setAttribute("aria-selected", String(on));
+      t.tabIndex = on ? 0 : -1;
+      $(t.getAttribute("aria-controls")).hidden = !on;
+    }
+    if (tab.id === "t-issued") loadIssued();
+    if (tab.id === "t-revoked") loadRevoked();
+  }
+  tabs.forEach((t, i) => {
+    t.addEventListener("click", () => select(t));
+    t.addEventListener("keydown", (e) => {
+      const d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+      if (!d) return;
+      const next = tabs[(i + d + tabs.length) % tabs.length];
+      next.focus();
+      select(next);
+    });
+  });
+
+  // ------------------------------------------------------------ state
+  async function loadState() {
+    try {
+      const s = await api("/api/state");
+      $("who").textContent = s.user ? `Signed in as ${s.user}` : "";
+      const bar = $("keybar");
+      if (s.key_loaded) {
+        bar.className = "keybar";
+        bar.replaceChildren("Signing key ", el("b", {}, "ready"), ". Public key fingerprint ", el("span", { class: "fp" }, s.key_fingerprint));
+      } else {
+        bar.className = "keybar bad";
+        bar.textContent = s.key_error || "No signing key uploaded yet. Licenses cannot be issued until you run export_key.py (see the README).";
+      }
+      if (s.public_check) $("revHelp").textContent = "Apps that check in online refuse these licenses within a day. Offline copies keep working until they next connect.";
+    } catch (e) {
+      $("keybar").className = "keybar bad";
+      $("keybar").textContent = e.message;
+    }
+  }
+
+  // ------------------------------------------------------------ request code preview
+  const CODE_RE = /OMR1(?:[\s-]*[A-Z2-7018]){1,29}/i;
+  function showBoxes() {
+    const box = $("boxes");
+    box.replaceChildren();
+    if ($("floating").checked) return;
+    const text = $("request").value;
+    const m = CODE_RE.exec(text);
+    if (!m) return;
+    const body = m[0].replace(/[\s-]/g, "").toUpperCase().slice(4);
+    const groups = ["OMR1"];
+    for (let i = 0; i < body.length; i += 5) groups.push(body.slice(i, i + 5));
+    groups.forEach((g, i) => box.append(el("span", { class: "grp" + (i === 0 ? " prefix" : "") }, ...Array.from(g, (c) => el("span", {}, c)))));
+    const complete = body.length === 29;
+    box.classList.toggle("dim", !complete);
+    const name = /^Computer:\s*(.+)$/m.exec(text);
+    box.append(el("span", { class: "found" }, complete
+      ? (name ? `Code found for ${name[1].trim()}. The checksum is checked when you issue.` : "Code found. The checksum is checked when you issue.")
+      : `${29 - body.length} characters still missing.`));
+  }
+  $("request").addEventListener("input", showBoxes);
+  $("floating").addEventListener("change", () => {
+    $("request").disabled = $("floating").checked;
+    showBoxes();
+  });
+  async function readFileInto(input, target, after) {
+    const f = input.files[0];
+    if (!f) return;
+    if (f.size > 64 * 1024) return;
+    $(target).value = await f.text();
+    input.value = "";
+    if (after) after();
+  }
+  $("reqFile").addEventListener("change", (e) => readFileInto(e.target, "request", showBoxes));
+  $("inspFile").addEventListener("change", (e) => readFileInto(e.target, "inspText"));
+
+  // ------------------------------------------------------------ issue
+  $("issueForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("issueBtn");
+    if (!$("customer").value.trim()) {
+      say("issueMsg", false, "Enter the customer name.");
+      $("customer").focus();
+      return;
+    }
+    if ($("floating").checked && !confirm("Issue a floating license? It works on any computer it is copied to.")) return;
+    btn.disabled = true;
+    say("issueMsg", true, "");
+    try {
+      const r = await api("/api/issue", {
+        body: {
+          customer: $("customer").value,
+          request: $("floating").checked ? "" : $("request").value,
+          floating: $("floating").checked,
+          expires: $("expires").value,
+          edition: $("edition").value,
+          features: $("features").value,
+          seats: Number($("seats").value || 1),
+          license_id: $("licenseId").value,
+          note: $("note").value,
+        },
+      });
+      lastIssued = { text: r.text, filename: r.filename };
+      download(r.text, r.filename);
+      const p = r.document.payload;
+      $("slipTitle").textContent = `License for ${p.customer}`;
+      facts($("slipFacts"), [
+        ["File", r.filename, "mono"],
+        ["Computer", p.machine ? (r.machine_name ? `${r.machine_name} (${p.machine.slice(0, 8)}…)` : `${p.machine.slice(0, 8)}…`) : "Any computer (floating)"],
+        ["Expires", p.expires_at ? day(p.expires_at) : "Never"],
+        ["Edition", p.edition],
+        ["Features", p.features.join(", ")],
+        ["Seats", String(p.seats)],
+        ["License id", p.license_id, "mono"],
+        ["Note", p.note],
+      ]);
+      const slip = $("slip");
+      slip.hidden = false;
+      slip.classList.remove("fresh");
+      void slip.offsetWidth;
+      slip.classList.add("fresh");
+      say("issueMsg", true, `Downloaded ${r.filename}. Send it to the customer.` + (r.logged ? "" : " It was not saved to the Issued list."));
+      slip.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    } catch (err) {
+      say("issueMsg", false, err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("dlAgain").addEventListener("click", () => lastIssued && download(lastIssued.text, lastIssued.filename));
+  $("copyLic").addEventListener("click", async () => {
+    if (!lastIssued) return;
+    try {
+      await navigator.clipboard.writeText(lastIssued.text);
+      $("copyLic").textContent = "Copied";
+      setTimeout(() => ($("copyLic").textContent = "Copy file text"), 1600);
+    } catch {
+      say("issueMsg", false, "This browser blocked the clipboard. Use Download again.");
+    }
+  });
+
+  // ------------------------------------------------------------ check
+  $("inspBtn").addEventListener("click", async () => {
+    const out = $("inspFacts");
+    out.hidden = true;
+    try {
+      const r = await api("/api/inspect", { body: { text: $("inspText").value } });
+      const p = r.payload || {};
+      const sig = r.signature_ok === true ? "Valid: signed with this site's key"
+        : r.signature_ok === false ? "Not valid for this key" : "Could not check: no signing key uploaded";
+      const sigNode = el("span", { class: "pill " + (r.signature_ok ? "ok" : "bad") }, sig);
+      const rev = r.revoked ? `Revoked${r.revoked.reason ? `: ${r.revoked.reason}` : ""}` : r.revoked === false ? "Not revoked" : "";
+      facts(out, [
+        ["Signature", sigNode],
+        ["Revocation", rev],
+        ["Customer", p.customer],
+        ["Issued", day(p.issued_at)],
+        ["Expires", p.expires_at ? day(p.expires_at) : "Never"],
+        ["Computer", p.machine ? p.machine : "Any computer (floating)", "mono"],
+        ["Edition", p.edition],
+        ["Features", Array.isArray(p.features) ? p.features.join(", ") : ""],
+        ["Seats", p.seats !== undefined ? String(p.seats) : ""],
+        ["License id", p.license_id, "mono"],
+        ["Note", p.note],
+      ]);
+      out.hidden = false;
+      say("inspMsg", r.signature_ok === true, r.signature_ok === true ? "The app will accept this signature." : "The app will refuse this license.");
+    } catch (err) {
+      say("inspMsg", false, err.message);
+    }
+  });
+
+  // ------------------------------------------------------------ issued
+  let issuedItems = [];
+  let revokedIds = new Set();
+  function renderIssued() {
+    const q = $("issuedFilter").value.trim().toLowerCase();
+    const body = $("issuedTable").tBodies[0];
+    body.replaceChildren();
+    const rows = issuedItems.filter((i) => !q || `${i.customer} ${i.license_id} ${i.machine_name || ""}`.toLowerCase().includes(q));
+    if (!rows.length) {
+      body.append(el("tr", {}, el("td", { class: "empty", colspan: "6" }, issuedItems.length ? "Nothing matches." : "Licenses you issue here appear in this list.")));
+      return;
+    }
+    for (const i of rows) {
+      body.append(el("tr", revokedIds.has(i.license_id) ? { class: "revoked" } : {},
+        el("td", {}, i.customer || "", i.edition && i.edition !== "standard" ? el("span", { class: "sub" }, i.edition) : null),
+        el("td", { class: "nw" }, day(i.issued_at)),
+        el("td", { class: "nw" }, i.expires_at ? day(i.expires_at) : "Never"),
+        el("td", {}, i.machine ? (i.machine_name || `${i.machine}…`) : "Floating"),
+        el("td", { class: "id" }, i.license_id),
+        el("td", {}, el("button", { type: "button", onclick: () => redownload(i.license_id) }, "Download")),
+      ));
+    }
+  }
+  async function loadIssued() {
+    say("issuedMsg", true, "");
+    try {
+      const [issued, rev] = await Promise.all([api("/api/issued"), api("/api/revocations").catch(() => ({ revoked: {} }))]);
+      issuedItems = issued.items;
+      revokedIds = new Set(Object.keys(rev.revoked || {}));
+      renderIssued();
+    } catch (err) {
+      say("issuedMsg", false, err.message);
+    }
+  }
+  async function redownload(id) {
+    try {
+      const r = await api("/api/issued/" + encodeURIComponent(id));
+      download(r.text, r.filename);
+    } catch (err) {
+      say("issuedMsg", false, err.message);
+    }
+  }
+  $("issuedFilter").addEventListener("input", renderIssued);
+
+  // ------------------------------------------------------------ revoked
+  let revokedMap = {};
+  async function loadRevoked() {
+    try {
+      revokedMap = (await api("/api/revocations")).revoked || {};
+      const body = $("revTable").tBodies[0];
+      body.replaceChildren();
+      const ids = Object.keys(revokedMap).sort((a, b) => String(revokedMap[b].at || "").localeCompare(String(revokedMap[a].at || "")));
+      if (!ids.length) {
+        body.append(el("tr", {}, el("td", { class: "empty", colspan: "4" }, "No license is revoked.")));
+        return;
+      }
+      for (const id of ids) {
+        const r = revokedMap[id];
+        body.append(el("tr", {},
+          el("td", { class: "id" }, id),
+          el("td", {}, r.reason || ""),
+          el("td", { class: "nw" }, day(r.at)),
+          el("td", {}, el("button", { type: "button", onclick: () => unrevoke(id) }, "Restore")),
+        ));
+      }
+    } catch (err) {
+      say("revMsg", false, err.message);
+    }
+  }
+  $("revForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const id = $("revId").value.trim();
+    if (!id) {
+      say("revMsg", false, "Enter the license id. It is on the Issued list and in the Check tab.");
+      return;
+    }
+    try {
+      await api("/api/revocations", { body: { license_id: id, reason: $("revReason").value } });
+      $("revId").value = "";
+      $("revReason").value = "";
+      say("revMsg", true, `Revoked ${id}.`);
+      loadRevoked();
+    } catch (err) {
+      say("revMsg", false, err.message);
+    }
+  });
+  async function unrevoke(id) {
+    try {
+      await api("/api/revocations/" + encodeURIComponent(id), { method: "DELETE" });
+      say("revMsg", true, `Restored ${id}.`);
+      loadRevoked();
+    } catch (err) {
+      say("revMsg", false, err.message);
+    }
+  }
+  $("revImport").addEventListener("change", async (e) => {
+    const f = e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    try {
+      const data = JSON.parse(await f.text());
+      const entries = Object.entries((data && data.revoked) || {});
+      if (!entries.length) throw new Error("That file has no revoked licenses in it.");
+      for (const [id, r] of entries) {
+        await api("/api/revocations", { body: { license_id: id, reason: (r && r.reason) || "", at: (r && r.at) || undefined } });
+      }
+      say("revMsg", true, `Imported ${entries.length} revoked license${entries.length === 1 ? "" : "s"}.`);
+      loadRevoked();
+    } catch (err) {
+      say("revMsg", false, err.message);
+    }
+  });
+  $("revExport").addEventListener("click", () => {
+    const out = {};
+    for (const [id, r] of Object.entries(revokedMap)) out[id] = { reason: r.reason || "", at: r.at || "" };
+    download(JSON.stringify({ revoked: out }, null, 2), "revocations.json");
+  });
+
+  loadState();
+})();

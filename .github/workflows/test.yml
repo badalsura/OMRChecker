@@ -31,6 +31,14 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
+      - name: Setup Node (cloud License Issuer tests)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cloud License Issuer route tests
+        run: node --test tools/license_cloud/test/*.test.mjs
+
       - name: Install Tesseract OCR
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
 

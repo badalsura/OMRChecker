@@ -1,0 +1,32 @@
+# Cloud License Issuer: see README.md for the one-time setup.
+name = "omr-license-issuer"
+main = "src/worker.js"
+compatibility_date = "2025-11-01"
+workers_dev = true
+# No per-version preview URLs: only the Access-protected workers.dev URL exists
+preview_urls = false
+
+# page.html / page.css / page.js.txt are bundled as plain text
+[[rules]]
+type = "Text"
+globs = ["**/*.html", "**/*.css", "**/*.txt"]
+fallthrough = false
+
+# Set with `npx wrangler secret put <NAME>` (secrets survive redeploys):
+#   LICENSE_PRIVATE_KEY  the signing key, via export_key.py (README step 4)
+#   TEAM_DOMAIN          https://<your-team>.cloudflareaccess.com
+#   POLICY_AUD           the Access application's Audience (AUD) tag
+#   ALLOWED_EMAILS       who may use the issuer, comma-separated
+
+[vars]
+# "true" opens POST /check for apps' online revocation check (needs an Access
+# Bypass policy for the path /check). Leave "false" until you switch that on.
+PUBLIC_CHECK = "false"
+
+# Revocation list and log of issued licenses. Wrangler 4.45+ creates the
+# namespace on the first deploy and writes its id back here.
+[[kv_namespaces]]
+binding = "LICENSES"
+
+[observability]
+enabled = true
