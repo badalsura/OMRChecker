@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>OMRChecker License Issuer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Mono:wght@400;600&family=Atkinson+Hyperlegible:wght@400;700&display=swap">
+<link rel="stylesheet" href="/page.css">
+<script src="/page.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="marks" aria-hidden="true"><i></i><i></i><i></i></span>
+    <h1>License Issuer</h1>
+  </div>
+  <p class="who" id="who">Checking sign-in</p>
+</header>
+
+<div class="keybar" id="keybar" role="status">Loading the signing key</div>
+
+<nav class="tabs" role="tablist" aria-label="Sections">
+  <button role="tab" id="t-issue" aria-controls="p-issue" aria-selected="true">Issue</button>
+  <button role="tab" id="t-check" aria-controls="p-check" aria-selected="false" tabindex="-1">Check a license</button>
+  <button role="tab" id="t-issued" aria-controls="p-issued" aria-selected="false" tabindex="-1">Issued</button>
+  <button role="tab" id="t-revoked" aria-controls="p-revoked" aria-selected="false" tabindex="-1">Revoked</button>
+</nav>
+
+<main>
+  <!-- ISSUE -->
+  <section id="p-issue" role="tabpanel" aria-labelledby="t-issue">
+    <form id="issueForm" novalidate>
+      <label for="request" class="lead">Customer's request code</label>
+      <p class="help">Paste the code from their Activation screen, their whole email, or the request file they saved.</p>
+      <textarea id="request" rows="3" spellcheck="false" autocomplete="off" placeholder="OMR1-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXX"></textarea>
+      <div class="boxes" id="boxes" aria-live="polite"></div>
+      <div class="fileline">
+        <label class="filebtn">Open request file<input type="file" id="reqFile" accept=".txt,.json,text/plain,application/json"></label>
+        <label class="check"><input type="checkbox" id="floating"> Floating: works on any computer</label>
+      </div>
+
+      <div class="grid">
+        <div class="field wide">
+          <label for="customer">Customer name</label>
+          <input id="customer" required maxlength="200" autocomplete="off" placeholder="Acme Exam Centre">
+        </div>
+        <div class="field">
+          <label for="expires">Expires on</label>
+          <input id="expires" type="date">
+          <span class="note">Leave empty for no expiry.</span>
+        </div>
+        <div class="field">
+          <label for="edition">Edition</label>
+          <input id="edition" value="standard" maxlength="80">
+        </div>
+      </div>
+
+      <details class="more">
+        <summary>Features, seats and notes</summary>
+        <div class="grid">
+          <div class="field wide">
+            <label for="features">Features</label>
+            <input id="features" value="core" spellcheck="false">
+            <span class="note">Comma-separated. core is always included.</span>
+          </div>
+          <div class="field">
+            <label for="seats">Seats</label>
+            <input id="seats" type="number" min="1" step="1" value="1">
+          </div>
+          <div class="field">
+            <label for="licenseId">License id</label>
+            <input id="licenseId" maxlength="64" spellcheck="false" placeholder="New random id">
+          </div>
+          <div class="field wide">
+            <label for="note">Note to yourself</label>
+            <input id="note" maxlength="500" placeholder="Order number, reseller">
+            <span class="note">Signed into the license, so the customer can read it.</span>
+          </div>
+        </div>
+      </details>
+
+      <button class="primary" type="submit" id="issueBtn">Issue and download</button>
+      <p class="msg" id="issueMsg" role="alert"></p>
+    </form>
+
+    <article class="slip" id="slip" hidden aria-label="Issued license">
+      <div class="slip-edge" aria-hidden="true"></div>
+      <div class="slip-body">
+        <h2 id="slipTitle">License issued</h2>
+        <dl id="slipFacts"></dl>
+        <div class="slip-actions">
+          <button type="button" id="dlAgain">Download again</button>
+          <button type="button" id="copyLic">Copy file text</button>
+        </div>
+      </div>
+    </article>
+  </section>
+
+  <!-- CHECK -->
+  <section id="p-check" role="tabpanel" aria-labelledby="t-check" hidden>
+    <label for="inspText" class="lead">A license file to check</label>
+    <p class="help">Open or paste any .omrlic. A license you issued from the desktop Issuer shows a valid signature here only if this site holds the same key, which is how you confirm the upload.</p>
+    <textarea id="inspText" rows="7" spellcheck="false" placeholder='{"payload": { … }, "signature": "…", "key_id": "v1"}'></textarea>
+    <div class="fileline">
+      <label class="filebtn">Open .omrlic file<input type="file" id="inspFile" accept=".omrlic,.json,application/json"></label>
+    </div>
+    <button class="primary" type="button" id="inspBtn">Check signature</button>
+    <p class="msg" id="inspMsg" role="alert"></p>
+    <dl class="facts" id="inspFacts" hidden></dl>
+  </section>
+
+  <!-- ISSUED -->
+  <section id="p-issued" role="tabpanel" aria-labelledby="t-issued" hidden>
+    <div class="row-head">
+      <h2>Licenses issued here</h2>
+      <input id="issuedFilter" type="search" placeholder="Find by customer or id" aria-label="Find by customer or id">
+    </div>
+    <p class="msg" id="issuedMsg" role="alert"></p>
+    <div class="table-wrap">
+      <table id="issuedTable">
+        <thead><tr><th>Customer</th><th>Issued</th><th>Expires</th><th>Computer</th><th>Id</th><th><span class="sr">Actions</span></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- REVOKED -->
+  <section id="p-revoked" role="tabpanel" aria-labelledby="t-revoked" hidden>
+    <h2>Revoked licenses</h2>
+    <p class="help" id="revHelp">Apps refuse a revoked license only when they check in online. Today's builds work offline, so revoking here takes effect once that check is switched on.</p>
+    <form id="revForm" class="grid" novalidate>
+      <div class="field">
+        <label for="revId">License id</label>
+        <input id="revId" maxlength="64" spellcheck="false" required>
+      </div>
+      <div class="field wide">
+        <label for="revReason">Reason</label>
+        <input id="revReason" maxlength="200" placeholder="Refunded, replaced">
+      </div>
+      <div class="field">
+        <button class="primary" type="submit">Revoke</button>
+      </div>
+    </form>
+    <p class="msg" id="revMsg" role="alert"></p>
+    <div class="table-wrap">
+      <table id="revTable">
+        <thead><tr><th>Id</th><th>Reason</th><th>When</th><th><span class="sr">Actions</span></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="fileline">
+      <label class="filebtn">Import revocations.json<input type="file" id="revImport" accept=".json,application/json"></label>
+      <button type="button" class="link" id="revExport">Download as revocations.json</button>
+    </div>
+  </section>
+</main>
+</body>
+</html>

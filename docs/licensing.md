@@ -127,6 +127,15 @@ is filled in for you, and `--key <file>` names another. Every issued license
 is also saved under `license-issuer\issued\` next to the exe, beside the
 revocation list. Close its console window to stop it.
 
+## The License Issuer on the web (Cloudflare)
+
+`tools/license_cloud` is the same Issuer as a web page on Cloudflare's free
+plan, reachable from any browser and locked to your email with Cloudflare
+Access. The private key is held as a Worker secret; licenses it issues are
+byte-for-byte the same format and verify in every existing build. It also keeps
+the revocation list and a log of issued licenses. Setup steps:
+[`tools/license_cloud/README.md`](../tools/license_cloud/README.md).
+
 ## Windows builds and releases
 
 Run **Build Windows portable exe** (Actions → workflow_dispatch) with
