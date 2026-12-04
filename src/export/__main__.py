@@ -125,8 +125,10 @@ def main(argv=None):
         provider = _reread_provider(engine)
         total = sum(1 for _ in factory())
 
-    def progress(done):
-        if done:
+    def progress(done, phase=None):
+        if phase == "finishing":
+            print(f"{done} rows, finishing the file…", flush=True)
+        elif done:
             print(f"{done} rows…", flush=True)
 
     try:

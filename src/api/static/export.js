@@ -18,6 +18,34 @@ export function initExport() {
 
 // ---- Jobs tab: every export, running or done ------------------------------
 const ACTIVE = ["queued", "running", "paused"];
+
+function exportPercent(record) {
+  const total = Math.max(record.total || 0, record.rows || 0);
+  return total ? Math.min(100, Math.round((100 * (record.rows || 0)) / total)) : 0;
+}
+
+function shortDuration(seconds) {
+  seconds = Math.max(0, Math.round(seconds));
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+}
+
+// "1,500 / 20,000 rows · 640 rows/s · about 28s left"
+export function exportProgressText(record) {
+  const rows = record.rows || 0;
+  const total = Math.max(record.total || 0, rows);
+  const parts = [`${rows.toLocaleString()} / ${total.toLocaleString()} rows`];
+  if (record.state === "queued") parts.push("waiting: 2 exports run at a time");
+  if (record.state === "running" && record.phase === "finishing") {
+    parts.push(record.format === "xlsx" ? "all rows in, finishing the Excel file…" : "finishing the file…");
+  } else if (record.state === "running" && record.rate) {
+    parts.push(`${Math.round(record.rate).toLocaleString()} rows/s`);
+    if (record.eta_s !== null && record.eta_s !== undefined) parts.push(`about ${shortDuration(record.eta_s)} left`);
+  }
+  if (record.state === "running" && !record.rate && record.format === "pdf") parts.push("PDF pages take longer");
+  return parts.join(" · ");
+}
 let exportsTimer = null;
 
 export async function refreshExports() {
@@ -35,7 +63,7 @@ export async function refreshExports() {
   for (const record of data.exports) {
     const running = ACTIVE.includes(record.state);
     active = active || running;
-    const pct = record.total ? Math.min(100, Math.round((100 * (record.rows || 0)) / record.total)) : 0;
+    const pct = exportPercent(record);
     const end = record.finished_at || (running ? Date.now() / 1000 : null);
     const start = record.started_at || record.created_at;
     const actions = [];
@@ -62,7 +90,7 @@ export async function refreshExports() {
         el("td", {}, el("div", {}, record.file_name), record.path ? el("div", { class: "mono small muted" }, record.path) : null, record.error && record.state !== "cancelled" ? el("div", { class: "small fs-warn" }, record.error) : null),
         el("td", { class: "small" }, `${record.format.toUpperCase()} · ${scopeText(record.filters || {})}`),
         el("td", {}, chip(record.state, record.state === "completed" ? "ok" : record.state === "failed" || record.state === "interrupted" ? "error" : record.state === "paused" ? "paused" : "")),
-        el("td", {}, running ? el("div", { class: "progress" + (record.state === "paused" ? " paused" : "") }, el("div", { style: { width: `${pct}%` } })) : null, el("span", { class: "small muted" }, `${record.rows || 0} / ${record.total} rows`)),
+        el("td", {}, running ? el("div", { class: "progress" + (record.state === "paused" ? " paused" : "") }, el("div", { style: { width: `${pct}%` } })) : null, el("span", { class: "small muted" }, running ? exportProgressText(record) : `${record.rows || 0} rows`)),
         el("td", { class: "muted small" }, fmtTime(record.created_at)),
         el("td", { class: "muted small" }, end && start ? fmtDuration(end - start) : ""),
         el("td", { class: "muted small" }, record.user || ""),
@@ -354,9 +382,8 @@ async function openExport(filters) {
         text.textContent = error.message;
         return;
       }
-      const pct = record.total ? Math.min(100, Math.round((100 * (record.rows || 0)) / record.total)) : 0;
-      bar.firstChild.style.width = `${pct}%`;
-      text.textContent = `${record.state} · ${record.rows || 0} / ${record.total} rows`;
+      bar.firstChild.style.width = `${exportPercent(record)}%`;
+      text.textContent = `${record.state} · ${exportProgressText(record)}`;
       pause.textContent = record.state === "paused" ? "Resume" : "Pause";
       if (!ACTIVE.includes(record.state)) break;
     }
