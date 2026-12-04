@@ -6,6 +6,7 @@ list and an iterator of (values, states) rows and never holds all rows.
 
 import csv
 import io
+import os
 import re
 import sqlite3
 from decimal import Decimal
@@ -50,10 +51,9 @@ def write_csv(path, columns, rows, options):
 # ---------------------------------------------------------------------------
 # XLSX
 # ---------------------------------------------------------------------------
-def write_xlsx(path, columns, rows, options):
+def write_xlsx(path, columns, rows, options, before_save=None):
     try:
         from openpyxl import Workbook
-        from openpyxl.cell import WriteOnlyCell
         from openpyxl.styles import Font, PatternFill
     except ImportError:
         raise ExportError("XLSX export needs openpyxl (pip install openpyxl)") from None
@@ -75,6 +75,73 @@ def write_xlsx(path, columns, rows, options):
             formats[index] = "@"
 
     workbook = Workbook(write_only=True)
+    try:
+        return _fill_xlsx(
+            workbook,
+            path,
+            columns,
+            rows,
+            max_rows,
+            base,
+            highlight,
+            fills,
+            bold,
+            formats,
+            before_save,
+        )
+    except BaseException:
+        _discard_workbook(workbook)
+        raise
+
+
+def _discard_workbook(workbook):
+    """
+    A write-only workbook streams each sheet into a temporary file that only
+    save() removes (or the end of the process): a cancelled or failed export
+    would leave it behind, gigabytes for a big one.
+    """
+    try:
+        from openpyxl.worksheet import _writer as sheet_writer
+    except ImportError:  # pragma: no cover
+        return
+    for sheet in list(getattr(workbook, "_sheets", [])):
+        rows = getattr(sheet, "_rows", None)
+        if rows is not None:
+            try:
+                rows.close()
+            except Exception:
+                pass
+        writer = getattr(sheet, "_writer", None)
+        out = getattr(writer, "out", None)
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+        if isinstance(out, str):
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            if out in sheet_writer.ALL_TEMP_FILES:
+                sheet_writer.ALL_TEMP_FILES.remove(out)
+
+
+def _fill_xlsx(
+    workbook,
+    path,
+    columns,
+    rows,
+    max_rows,
+    base,
+    highlight,
+    fills,
+    bold,
+    formats,
+    before_save=None,
+):
+    from openpyxl.cell import WriteOnlyCell
+
     sheet, sheet_rows, sheets, count = None, max_rows, 0, 0
 
     def new_sheet():
@@ -116,6 +183,9 @@ def write_xlsx(path, columns, rows, options):
         count += 1
     if sheet is None:
         new_sheet()
+    if before_save:
+        # Zipping the sheets can take a while for a big export
+        before_save(count)
     workbook.save(path)
     return count
 
@@ -143,7 +213,7 @@ def _fit(c, text, width, font, size):
     return text + "…"
 
 
-def pdf_table(c, columns, rows_factory, options, title):
+def pdf_table(c, columns, rows_factory, options, title, on_band=None):
     """Results table, split into column bands when it is too wide for a page."""
     A4, landscape, _ = _reportlab()
     page_w, page_h = landscape(A4)
@@ -163,6 +233,8 @@ def pdf_table(c, columns, rows_factory, options, title):
     row_h = size * 1.6
     count = 0
     for band_no, band in enumerate(bands):
+        if on_band:
+            on_band(band_no)
         scale = usable / sum(widths[i] for i in band)
         band_widths = [widths[i] * min(scale, 2.5) for i in band]
         y = page_h

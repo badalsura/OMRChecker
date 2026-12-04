@@ -4,9 +4,11 @@ background thread, keep the file under <data_dir>/exports/ for download, and
 store reusable export profiles under <data_dir>/export_profiles/.
 """
 
+import multiprocessing
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -27,6 +29,7 @@ from src.export import (
     export_results,
     plan_columns,
 )
+from src.export.parallel import ParallelRows
 from src.export.rows import RowBuilder
 from src.logger import logger
 
@@ -69,6 +72,11 @@ class ExportCancelled(Exception):
 
 
 ACTIVE = ("queued", "running", "paused")
+# Below this many sheets an export is built in the server thread: starting
+# worker processes would take longer than the work
+PARALLEL_MIN_SHEETS = 2000
+# Formats whose rows come from worker processes (PDF needs the results)
+PARALLEL_FORMATS = ("csv", "xlsx", "sqlite", "sql")
 
 
 class ExportManager:
@@ -78,6 +86,10 @@ class ExportManager:
         self.profiles = ctx.data.root / "export_profiles"
         self.profiles.mkdir(parents=True, exist_ok=True)
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="omr-export")
+        # Worker processes that read result.json files and build rows,
+        # shared by the running exports; started on first use
+        self.builders = None
+        self.builders_lock = threading.Lock()
         self.lock = threading.Lock()
         self.cancelled = set()
         # Paused exports: id -> Event, cleared while paused
@@ -122,7 +134,9 @@ class ExportManager:
             if paused:
                 gate.clear()
             started = export_id in self.live
-            record["state"] = "paused" if paused else ("running" if started else "queued")
+            record["state"] = (
+                "paused" if paused else ("running" if started else "queued")
+            )
             if paused:
                 record["paused_at"] = time.time()
             write_json_atomic(self.record_path(export_id), record)
@@ -146,7 +160,9 @@ class ExportManager:
             return None
         request = record.get("request")
         if not request:
-            raise ExportError("This export was made before Run again existed; start it from Results")
+            raise ExportError(
+                "This export was made before Run again existed; start it from Results"
+            )
         return self.create(ExportRequest(**request), user, scope)
 
     # ---- profiles --------------------------------------------------------
@@ -339,17 +355,79 @@ class ExportManager:
             stem = slugify(filters["template_id"], "results")
         return f"{stem}.{EXTENSIONS[fmt]}"
 
+    # ---- worker processes ------------------------------------------------
+    def builder_workers(self):
+        configured = getattr(self.ctx.settings, "export_workers", 0) or 0
+        if configured > 0:
+            return configured
+        from src.utils.cpu import default_workers
+
+        return max(1, min(default_workers(), 8))
+
+    def builder_pool(self):
+        with self.builders_lock:
+            if self.builders is None:
+                from src.utils.cpu import prepare_worker_environment
+
+                prepare_worker_environment()
+                context = multiprocessing.get_context(self.ctx.settings.mp_start_method)
+                self.builders = ProcessPoolExecutor(
+                    max_workers=self.builder_workers(), mp_context=context
+                )
+            return self.builders
+
+    def reset_builder_pool(self, broken):
+        with self.builders_lock:
+            if self.builders is broken and broken is not None:
+                broken.shutdown(wait=False, cancel_futures=True)
+                self.builders = None
+
+    def use_parallel(self, record):
+        return (
+            record["format"] in PARALLEL_FORMATS
+            and (record.get("total") or 0) >= PARALLEL_MIN_SHEETS
+            and self.builder_workers() > 1
+        )
+
+    def row_source(self, record, profile, check):
+        """Rows built in worker processes (see src.export.parallel)."""
+        index, scans = self.ctx.index, self.ctx.data
+        filters = record["filters"]
+        pool = self.builder_pool()
+
+        def paths():
+            for row in index.iter_results(**filters):
+                yield str(scans.scan_dir(row["id"]) / "result.json")
+
+        def source(builder):
+            parallel = ParallelRows(
+                pool, paths(), builder.columns, profile, builder.custom_labels
+            )
+            try:
+                yield from parallel.rows(builder, check)
+            except BrokenProcessPool:
+                self.reset_builder_pool(pool)
+                raise ExportError(
+                    "An export worker process stopped unexpectedly; run the export again"
+                ) from None
+
+        return source
+
     def run(self, record, profile, sql_url):
         export_id = record["id"]
         path = self.file_of(record)
         rows_of = self.results_factory(record["filters"])
 
+        def check():
+            # Pause blocks here; Cancel raises
+            self.wait_if_paused(export_id)
+            if export_id in self.cancelled:
+                raise ExportCancelled()
+
         def results():
             # Checked on every sheet, so Cancel and Pause act promptly
             for result in rows_of():
-                self.wait_if_paused(export_id)
-                if export_id in self.cancelled:
-                    raise ExportCancelled()
+                check()
                 yield result
 
         if export_id in self.cancelled:
@@ -357,13 +435,36 @@ class ExportManager:
         with self.lock:
             self.live[export_id] = record
             gate = self.gates.get(export_id)
-            record["state"] = "paused" if gate is not None and not gate.is_set() else "running"
+            record["state"] = (
+                "paused" if gate is not None and not gate.is_set() else "running"
+            )
             record["started_at"] = time.time()
             write_json_atomic(self.record_path(export_id), record)
 
-        def progress(done):
+        last = {"t": None, "rows": 0}
+
+        def progress(done, phase=None):
+            now = time.time()
             with self.lock:
+                # Rows per second, smoothed; time spent paused is not counted
+                # because no progress arrives while paused
+                if last["t"] is not None and now > last["t"] and done > last["rows"]:
+                    speed = (done - last["rows"]) / (now - last["t"])
+                    previous = record.get("rate")
+                    record["rate"] = round(
+                        speed if not previous else 0.7 * previous + 0.3 * speed, 1
+                    )
+                    total = max(record.get("total") or 0, done)
+                    record["eta_s"] = (
+                        round((total - done) / record["rate"])
+                        if record["rate"]
+                        else None
+                    )
+                last["t"], last["rows"] = now, done
                 record["rows"] = done
+                if phase:
+                    record["phase"] = phase
+                    record["eta_s"] = None
                 write_json_atomic(self.record_path(export_id), record)
 
         try:
@@ -378,10 +479,19 @@ class ExportManager:
                 title=record["file_name"],
                 sql_url=sql_url,
                 progress=progress,
+                row_source=(
+                    self.row_source(record, profile, check)
+                    if self.use_parallel(record)
+                    else None
+                ),
             )
             outcome = dict(
+                eta_s=None,
+                phase=None,
                 state="completed",
                 rows=report["rows"],
+                # Sheets added while it ran (a job still reading) are counted
+                total=max(record.get("total") or 0, report["rows"]),
                 columns=report["columns"],
                 warnings=report["warnings"],
                 download_url=f"/exports/{export_id}/download",
@@ -435,6 +545,10 @@ class ExportManager:
 
     def stop(self):
         self.pool.shutdown(wait=False)
+        with self.builders_lock:
+            if self.builders is not None:
+                self.builders.shutdown(wait=False, cancel_futures=True)
+                self.builders = None
 
 
 def _jsonable(value):
@@ -513,7 +627,10 @@ def register(app, ctx, secured):
         return record
 
     @app.post(
-        "/exports/{export_id}/rerun", tags=["exports"], dependencies=secured, status_code=201
+        "/exports/{export_id}/rerun",
+        tags=["exports"],
+        dependencies=secured,
+        status_code=201,
     )
     def rerun_export(export_id: str, request: Request):
         """Start the same export again (same sheets, format, profile and folder)."""

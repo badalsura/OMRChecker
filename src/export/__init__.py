@@ -13,6 +13,8 @@ meant for subsets and refuses very large counts).
 The API (POST /exports) and the CLI (python -m src.export) are thin wrappers.
 """
 
+import time
+
 from src.export.profile import (
     FIELD_TYPES,
     META_COLUMNS,
@@ -100,10 +102,17 @@ def export_results(
     title="OMR results",
     sql_url=None,
     progress=None,
+    row_source=None,
 ):
     """
     Write an export; returns a report {rows, warnings, cast_failures, ...}.
     results_factory() must return a fresh iterator of result dicts each call.
+    row_source(builder), when given, yields the (values, states) rows instead
+    of building them here from results_factory() (src.export.parallel builds
+    them in worker processes); PDF always builds here, it needs the results.
+    progress(done) is called about twice a second while rows are written, and
+    progress(done, "finishing") once all rows are in but the file is still
+    being completed (XLSX zips its sheets at the end).
     Raises ExportError / LossyCastError (the caller removes partial files).
     """
     if fmt not in FORMATS:
@@ -118,16 +127,29 @@ def export_results(
         columns = sql_columns(columns)
     builder = RowBuilder(columns, profile, custom_labels)
 
+    tick = Ticker(progress)
+
     def rows():
-        for index, result in enumerate(results_factory()):
-            if progress and index % 500 == 0:
-                progress(index)
-            yield builder.build(result)
+        if row_source is not None:
+            source = row_source(builder)
+        else:
+            source = (builder.build(result) for result in results_factory())
+        for index, row in enumerate(source):
+            tick(index)
+            yield row
 
     if fmt == "csv":
         count = write_csv(out_path, columns, rows(), profile.csv)
     elif fmt == "xlsx":
-        count = write_xlsx(out_path, columns, rows(), profile.xlsx)
+        count = write_xlsx(
+            out_path,
+            columns,
+            rows(),
+            profile.xlsx,
+            before_save=(
+                (lambda done: progress(done, "finishing")) if progress else None
+            ),
+        )
     elif fmt == "sqlite":
         count = write_sqlite(
             out_path,
@@ -160,6 +182,7 @@ def export_results(
             image_provider,
             total,
             title,
+            tick,
         )
     if builder.cast_failures:
         warnings.append(
@@ -174,8 +197,33 @@ def export_results(
     }
 
 
+class Ticker:
+    """Calls progress(done) at most every `every` seconds (and for row 0)."""
+
+    def __init__(self, progress, every=0.5):
+        self.progress = progress
+        self.every = every
+        self.last = None
+
+    def __call__(self, done):
+        if not self.progress:
+            return
+        now = time.monotonic()
+        if self.last is None or now - self.last >= self.every:
+            self.last = now
+            self.progress(done)
+
+
 def _write_pdf(
-    out_path, columns, results_factory, builder, profile, image_provider, total, title
+    out_path,
+    columns,
+    results_factory,
+    builder,
+    profile,
+    image_provider,
+    total,
+    title,
+    tick=None,
 ):
     from src.export.writers import _reportlab
 
@@ -199,16 +247,29 @@ def _write_pdf(
     count = 0
     if mode in ("table", "both"):
 
+        # "both" goes over the sheets twice: the table is the first half
+        table_share = 0.5 if mode == "both" else 1.0
+
         def rows_factory():
-            for result in results_factory():
+            for index, result in enumerate(results_factory()):
+                if tick and band_count[0] == 0:
+                    tick(int(index * table_share))
                 yield builder.build(result)
 
-        count = pdf_table(c, columns, rows_factory, options, title)
+        band_count = [0]
+
+        def on_band(band_no):
+            band_count[0] = band_no
+
+        count = pdf_table(c, columns, rows_factory, options, title, on_band)
         builder.rows = 0
     if mode in ("sheets", "both"):
 
         def items():
+            done = count if mode == "both" else 0
             for index, result in enumerate(results_factory()):
+                if tick:
+                    tick(index if not done else done // 2 + index // 2)
                 if index >= max_sheets:
                     raise ExportError(
                         f"More than {max_sheets} sheets (pdf.maxSheets); narrow the filter"
