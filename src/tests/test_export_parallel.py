@@ -156,14 +156,18 @@ def test_api_parallel_export_is_identical(tmp_path, monkeypatch):
         template = spec.to_template(pre_processors=[])
         template_id = client.post(
             "/templates",
-            files=[("files", ("template.json", json.dumps(template), "application/json"))],
+            files=[
+                ("files", ("template.json", json.dumps(template), "application/json"))
+            ],
             data={"name": "Par"},
         ).json()["id"]
         files = []
         for i in range(4):
             image, _ = render_sheet(spec, random_answers(spec, rng), rng=rng)
             files.append(("files", (f"p{i}.png", png_bytes(image), "image/png")))
-        job = client.post("/jobs", data={"template_id": template_id}, files=files).json()
+        job = client.post(
+            "/jobs", data={"template_id": template_id}, files=files
+        ).json()
         job = wait_for_job(client, job["id"])
         body = {"format": "csv", "filters": {"job_id": job["id"]}, "wait": True}
 

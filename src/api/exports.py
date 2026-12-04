@@ -4,9 +4,9 @@ background thread, keep the file under <data_dir>/exports/ for download, and
 store reusable export profiles under <data_dir>/export_profiles/.
 """
 
+import multiprocessing
 import threading
 import time
-import multiprocessing
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
@@ -134,7 +134,9 @@ class ExportManager:
             if paused:
                 gate.clear()
             started = export_id in self.live
-            record["state"] = "paused" if paused else ("running" if started else "queued")
+            record["state"] = (
+                "paused" if paused else ("running" if started else "queued")
+            )
             if paused:
                 record["paused_at"] = time.time()
             write_json_atomic(self.record_path(export_id), record)
@@ -158,7 +160,9 @@ class ExportManager:
             return None
         request = record.get("request")
         if not request:
-            raise ExportError("This export was made before Run again existed; start it from Results")
+            raise ExportError(
+                "This export was made before Run again existed; start it from Results"
+            )
         return self.create(ExportRequest(**request), user, scope)
 
     # ---- profiles --------------------------------------------------------
@@ -431,7 +435,9 @@ class ExportManager:
         with self.lock:
             self.live[export_id] = record
             gate = self.gates.get(export_id)
-            record["state"] = "paused" if gate is not None and not gate.is_set() else "running"
+            record["state"] = (
+                "paused" if gate is not None and not gate.is_set() else "running"
+            )
             record["started_at"] = time.time()
             write_json_atomic(self.record_path(export_id), record)
 
@@ -449,7 +455,11 @@ class ExportManager:
                         speed if not previous else 0.7 * previous + 0.3 * speed, 1
                     )
                     total = max(record.get("total") or 0, done)
-                    record["eta_s"] = round((total - done) / record["rate"]) if record["rate"] else None
+                    record["eta_s"] = (
+                        round((total - done) / record["rate"])
+                        if record["rate"]
+                        else None
+                    )
                 last["t"], last["rows"] = now, done
                 record["rows"] = done
                 if phase:
@@ -469,9 +479,11 @@ class ExportManager:
                 title=record["file_name"],
                 sql_url=sql_url,
                 progress=progress,
-                row_source=self.row_source(record, profile, check)
-                if self.use_parallel(record)
-                else None,
+                row_source=(
+                    self.row_source(record, profile, check)
+                    if self.use_parallel(record)
+                    else None
+                ),
             )
             outcome = dict(
                 eta_s=None,
@@ -615,7 +627,10 @@ def register(app, ctx, secured):
         return record
 
     @app.post(
-        "/exports/{export_id}/rerun", tags=["exports"], dependencies=secured, status_code=201
+        "/exports/{export_id}/rerun",
+        tags=["exports"],
+        dependencies=secured,
+        status_code=201,
     )
     def rerun_export(export_id: str, request: Request):
         """Start the same export again (same sheets, format, profile and folder)."""

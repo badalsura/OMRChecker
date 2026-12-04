@@ -54,7 +54,6 @@ def write_csv(path, columns, rows, options):
 def write_xlsx(path, columns, rows, options, before_save=None):
     try:
         from openpyxl import Workbook
-        from openpyxl.cell import WriteOnlyCell
         from openpyxl.styles import Font, PatternFill
     except ImportError:
         raise ExportError("XLSX export needs openpyxl (pip install openpyxl)") from None
@@ -78,8 +77,17 @@ def write_xlsx(path, columns, rows, options, before_save=None):
     workbook = Workbook(write_only=True)
     try:
         return _fill_xlsx(
-            workbook, path, columns, rows, max_rows, base, highlight, fills, bold,
-            formats, before_save,
+            workbook,
+            path,
+            columns,
+            rows,
+            max_rows,
+            base,
+            highlight,
+            fills,
+            bold,
+            formats,
+            before_save,
         )
     except BaseException:
         _discard_workbook(workbook)
@@ -120,7 +128,16 @@ def _discard_workbook(workbook):
 
 
 def _fill_xlsx(
-    workbook, path, columns, rows, max_rows, base, highlight, fills, bold, formats,
+    workbook,
+    path,
+    columns,
+    rows,
+    max_rows,
+    base,
+    highlight,
+    fills,
+    bold,
+    formats,
     before_save=None,
 ):
     from openpyxl.cell import WriteOnlyCell

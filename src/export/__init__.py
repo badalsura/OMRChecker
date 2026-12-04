@@ -146,7 +146,9 @@ def export_results(
             columns,
             rows(),
             profile.xlsx,
-            before_save=(lambda done: progress(done, "finishing")) if progress else None,
+            before_save=(
+                (lambda done: progress(done, "finishing")) if progress else None
+            ),
         )
     elif fmt == "sqlite":
         count = write_sqlite(
